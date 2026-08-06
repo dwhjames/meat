@@ -118,58 +118,18 @@ func (tb *toolbox) run(ctx context.Context, name string, input json.RawMessage) 
 	}
 }
 
-// resolveInRoot joins rel to the repo root and verifies both the lexical path
-// and its symlink-resolved target stay inside it. The second check is important:
-// a repository can contain a symlink whose target is outside the repository,
-// and os.ReadFile follows that link.
-func (tb *toolbox) resolveInRoot(rel string) (string, error) {
+// cleanRepoPath validates and cleans a path supplied relative to the repo root.
+// File operations must still be performed with os.OpenInRoot: lexical
+// validation alone cannot account for symlinks.
+func cleanRepoPath(rel string) (string, error) {
 	clean := filepath.Clean(rel)
 	if filepath.IsAbs(clean) {
 		return "", fmt.Errorf("path must be relative to the repo root")
 	}
-	rootAbs, err := filepath.Abs(tb.root)
-	if err != nil {
-		return "", err
-	}
-	absAbs, err := filepath.Abs(filepath.Join(tb.root, clean))
-	if err != nil {
-		return "", err
-	}
-	if !pathWithinRoot(rootAbs, absAbs) {
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path escapes the repo root")
 	}
-	rootReal, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		return "", fmt.Errorf("resolve repo root: %w", err)
-	}
-	rootReal, err = filepath.Abs(rootReal)
-	if err != nil {
-		return "", err
-	}
-	targetReal, err := filepath.EvalSymlinks(absAbs)
-	if err != nil {
-		return "", fmt.Errorf("resolve path: %w", err)
-	}
-	targetReal, err = filepath.Abs(targetReal)
-	if err != nil {
-		return "", err
-	}
-	if !pathWithinRoot(rootReal, targetReal) {
-		return "", fmt.Errorf("path resolves outside the repo root")
-	}
-	// Return the canonical target so the subsequent read does not follow the
-	// validated symlink path a second time.
-	return targetReal, nil
-}
-
-// pathWithinRoot reports whether path is root itself or a descendant of root.
-// filepath.Rel avoids false positives such as /repo-other matching /repo.
-func pathWithinRoot(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil || filepath.IsAbs(rel) {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+	return clean, nil
 }
 
 type readFileInput struct {
@@ -183,11 +143,16 @@ func (tb *toolbox) readFile(raw json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return fmt.Sprintf("invalid input: %v", err), true
 	}
-	abs, err := tb.resolveInRoot(in.Path)
+	path, err := cleanRepoPath(in.Path)
 	if err != nil {
 		return err.Error(), true
 	}
-	data, err := os.ReadFile(abs)
+	file, err := os.OpenInRoot(tb.root, path)
+	if err != nil {
+		return fmt.Sprintf("read %s: %v", in.Path, err), true
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return fmt.Sprintf("read %s: %v", in.Path, err), true
 	}
@@ -213,10 +178,11 @@ func (tb *toolbox) grep(ctx context.Context, raw json.RawMessage) (string, bool)
 	}
 	args := []string{"grep", "-n", "-I", "--no-color", "-e", in.Pattern}
 	if in.Path != "" {
-		if _, err := tb.resolveInRoot(in.Path); err != nil {
+		path, err := cleanRepoPath(in.Path)
+		if err != nil {
 			return err.Error(), true
 		}
-		args = append(args, "--", in.Path)
+		args = append(args, "--", path)
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = tb.root
