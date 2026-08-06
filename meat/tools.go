@@ -118,8 +118,10 @@ func (tb *toolbox) run(ctx context.Context, name string, input json.RawMessage) 
 	}
 }
 
-// resolveInRoot joins rel to the repo root and verifies the result stays inside
-// it, defeating path traversal via .. or absolute paths.
+// resolveInRoot joins rel to the repo root and verifies both the lexical path
+// and its symlink-resolved target stay inside it. The second check is important:
+// a repository can contain a symlink whose target is outside the repository,
+// and os.ReadFile follows that link.
 func (tb *toolbox) resolveInRoot(rel string) (string, error) {
 	clean := filepath.Clean(rel)
 	if filepath.IsAbs(clean) {
@@ -133,10 +135,41 @@ func (tb *toolbox) resolveInRoot(rel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if absAbs != rootAbs && !strings.HasPrefix(absAbs, rootAbs+string(os.PathSeparator)) {
+	if !pathWithinRoot(rootAbs, absAbs) {
 		return "", fmt.Errorf("path escapes the repo root")
 	}
-	return absAbs, nil
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root: %w", err)
+	}
+	rootReal, err = filepath.Abs(rootReal)
+	if err != nil {
+		return "", err
+	}
+	targetReal, err := filepath.EvalSymlinks(absAbs)
+	if err != nil {
+		return "", fmt.Errorf("resolve path: %w", err)
+	}
+	targetReal, err = filepath.Abs(targetReal)
+	if err != nil {
+		return "", err
+	}
+	if !pathWithinRoot(rootReal, targetReal) {
+		return "", fmt.Errorf("path resolves outside the repo root")
+	}
+	// Return the canonical target so the subsequent read does not follow the
+	// validated symlink path a second time.
+	return targetReal, nil
+}
+
+// pathWithinRoot reports whether path is root itself or a descendant of root.
+// filepath.Rel avoids false positives such as /repo-other matching /repo.
+func pathWithinRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 type readFileInput struct {

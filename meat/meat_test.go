@@ -362,6 +362,30 @@ func TestToolboxGrepAndPathConfinement(t *testing.T) {
 	}
 }
 
+func TestToolboxReadFileRejectsSymlinkOutsideRepo(t *testing.T) {
+	repo := gitRepo(t, map[string]string{"a.go": "package a\n"})
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("outside secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(repo, "link.txt")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+
+	input, err := json.Marshal(readFileInput{Path: "link.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, isErr := (&toolbox{root: repo}).readFile(input)
+	if !isErr {
+		t.Fatalf("want external symlink rejected, got %q", out)
+	}
+	if strings.Contains(out, "outside secret") {
+		t.Fatalf("rejected read leaked target contents: %q", out)
+	}
+}
+
 // TestAbridge_RejectsOversizeDiff: a diff over the total cap must be refused
 // up front with actionable advice, never sent to the model — chunking makes
 // large diffs feasible, not unbounded.
