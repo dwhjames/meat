@@ -62,9 +62,14 @@ type Tool struct {
 
 // Response is a single model reply.
 type Response struct {
-	Content      []Block
+	Content []Block
+	// InputTokens counts all input processed, including cached.
 	InputTokens  int
 	OutputTokens int
+	// CacheWriteTokens and CacheReadTokens split InputTokens by billing rate.
+	// Zero on providers without an explicit prompt cache.
+	CacheWriteTokens int
+	CacheReadTokens  int
 }
 
 // Model is the minimal LLM interface meat needs. It is provider-agnostic: the

@@ -71,7 +71,7 @@ func NewAnthropicFromEnv(ctx context.Context, model string) (*AnthropicModel, er
 type antReq struct {
 	Model     string       `json:"model"`
 	MaxTokens int          `json:"max_tokens"`
-	System    string       `json:"system"`
+	System    []antBlock   `json:"system"`
 	Messages  []antMessage `json:"messages"`
 	Tools     []antTool    `json:"tools,omitempty"`
 }
@@ -82,15 +82,25 @@ type antMessage struct {
 }
 
 type antBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   string          `json:"content,omitempty"`
-	IsError   bool            `json:"is_error,omitempty"`
+	Type         string           `json:"type"`
+	Text         string           `json:"text,omitempty"`
+	ID           string           `json:"id,omitempty"`
+	Name         string           `json:"name,omitempty"`
+	Input        json.RawMessage  `json:"input,omitempty"`
+	ToolUseID    string           `json:"tool_use_id,omitempty"`
+	Content      string           `json:"content,omitempty"`
+	IsError      bool             `json:"is_error,omitempty"`
+	CacheControl *antCacheControl `json:"cache_control,omitempty"`
 }
+
+// antCacheControl marks a cache breakpoint: the request prefix up to and
+// including the marked block is cached.
+type antCacheControl struct {
+	Type string `json:"type"`
+}
+
+// The 5-minute lifetime outlasts one Abridge run's 4-minute budget.
+var ephemeralCache = &antCacheControl{Type: "ephemeral"}
 
 type antTool struct {
 	Name        string          `json:"name"`
@@ -102,8 +112,10 @@ type antResp struct {
 	Content    []antBlock `json:"content"`
 	StopReason string     `json:"stop_reason"`
 	Usage      struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
+		InputTokens              int `json:"input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	} `json:"usage"`
 	Error *struct {
 		Type    string `json:"type"`
@@ -117,13 +129,17 @@ func (m *AnthropicModel) Generate(ctx context.Context, system string, messages [
 		return nil, fmt.Errorf("meat: AnthropicModel.APIKey is empty")
 	}
 
+	// The loop re-sends the whole conversation every turn, so most input is a
+	// replay of an identical prefix. Cache the system prompt (stable across
+	// runs) and the numbered diff (stable across turns).
 	reqBody := antReq{
 		Model:     cmpOr(m.Model, DefaultAnthropicModel),
 		MaxTokens: maxOutputTokens,
-		System:    system,
+		System:    []antBlock{{Type: "text", Text: system, CacheControl: ephemeralCache}},
 		Messages:  toAntMessages(messages),
 		Tools:     toAntTools(tools),
 	}
+	markCacheBreakpoints(reqBody.Messages)
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
@@ -153,9 +169,14 @@ func (m *AnthropicModel) Generate(ctx context.Context, system string, messages [
 		return nil, fmt.Errorf("anthropic response truncated at max_tokens (%d); the diff may be too large to abridge in one pass", maxOutputTokens)
 	}
 
+	// InputTokens stays the total processed, so it stays comparable to
+	// pre-caching runs; the breakdown splits it by billing rate.
 	out := &Response{
-		InputTokens:  resp.Usage.InputTokens,
-		OutputTokens: resp.Usage.OutputTokens,
+		InputTokens: resp.Usage.InputTokens +
+			resp.Usage.CacheCreationInputTokens + resp.Usage.CacheReadInputTokens,
+		OutputTokens:     resp.Usage.OutputTokens,
+		CacheWriteTokens: resp.Usage.CacheCreationInputTokens,
+		CacheReadTokens:  resp.Usage.CacheReadInputTokens,
 	}
 	for _, b := range resp.Content {
 		switch b.Type {
@@ -250,6 +271,24 @@ func toAntTools(tools []Tool) []antTool {
 		out = append(out, antTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
 	return out
+}
+
+// markCacheBreakpoints marks the first message (the numbered diff) and the
+// last, which rolls forward each turn to absorb accumulated tool results.
+// Anthropic allows four breakpoints per request; the system prompt uses one.
+func markCacheBreakpoints(msgs []antMessage) {
+	mark := func(m *antMessage) {
+		if len(m.Content) > 0 {
+			m.Content[len(m.Content)-1].CacheControl = ephemeralCache
+		}
+	}
+	if len(msgs) == 0 {
+		return
+	}
+	mark(&msgs[0])
+	if len(msgs) > 1 {
+		mark(&msgs[len(msgs)-1])
+	}
 }
 
 func toAntMessages(messages []Message) []antMessage {

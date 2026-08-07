@@ -100,8 +100,13 @@ type Result struct {
 	// Summary is a one-line, high-level description of the change.
 	Summary string `json:"summary"`
 	// InputTokens and OutputTokens are the cumulative token usage across the run.
+	// InputTokens counts all input processed, including cached.
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
+	// CacheWriteTokens and CacheReadTokens split InputTokens by billing rate.
+	// Zero on providers without an explicit prompt cache.
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
 }
 
 // noToolCallNudge is sent when the model produced text but no tool call. Like
@@ -158,7 +163,7 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 		progress = func(string) {}
 	}
 
-	var inTok, outTok int
+	var inTok, outTok, cacheWrite, cacheRead int
 	var retentionNudged bool
 	var fallback *Result
 
@@ -167,14 +172,15 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 		resp, err := model.Generate(ctx, systemPrompt, messages, tools)
 		if err != nil {
 			if fallback != nil && callerCtx.Err() == nil {
-				fallback.InputTokens = inTok
-				fallback.OutputTokens = outTok
+				setUsage(fallback, inTok, outTok, cacheWrite, cacheRead)
 				return fallback, nil
 			}
 			return nil, fmt.Errorf("meat: model generate: %w", err)
 		}
 		inTok += resp.InputTokens
 		outTok += resp.OutputTokens
+		cacheWrite += resp.CacheWriteTokens
+		cacheRead += resp.CacheReadTokens
 
 		messages = append(messages, Message{Role: RoleAssistant, Content: resp.Content})
 
@@ -195,11 +201,10 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 
 		if tb.submitSeen {
 			candidate := &Result{
-				SmartDiff:    tb.smartDiff,
-				Summary:      tb.submitted.Summary,
-				InputTokens:  inTok,
-				OutputTokens: outTok,
+				SmartDiff: tb.smartDiff,
+				Summary:   tb.submitted.Summary,
 			}
+			setUsage(candidate, inTok, outTok, cacheWrite, cacheRead)
 			canRefine := !retentionNudged && turn+1 < maxTurns &&
 				tb.submittedPlan != nil && retentionPressure(tb.submittedPlan.stats)
 			if canRefine {
@@ -228,11 +233,16 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 		if err := callerCtx.Err(); err != nil {
 			return nil, fmt.Errorf("meat: caller context: %w", err)
 		}
-		fallback.InputTokens = inTok
-		fallback.OutputTokens = outTok
+		setUsage(fallback, inTok, outTok, cacheWrite, cacheRead)
 		return fallback, nil
 	}
 	return nil, fmt.Errorf("meat: agent did not submit within %d turns", maxTurns)
+}
+
+// setUsage stamps cumulative token counters onto a result.
+func setUsage(r *Result, in, out, cacheWrite, cacheRead int) {
+	r.InputTokens, r.OutputTokens = in, out
+	r.CacheWriteTokens, r.CacheReadTokens = cacheWrite, cacheRead
 }
 
 // The static model-visible user-prompt fragments. Every string the model can
