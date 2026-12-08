@@ -121,6 +121,52 @@ func TestAbridge_AnthropicEditPlanEndToEnd(t *testing.T) {
 	}
 }
 
+// TestAbridge_CacheCountersPropagate pins the usage accounting: the
+// provider reports uncached, cache-write, and cache-read tokens separately,
+// and Result.InputTokens is their total (comparable to pre-caching runs)
+// while the split survives the trip through the agent loop.
+func TestAbridge_CacheCountersPropagate(t *testing.T) {
+	const diff = "diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-old\n+new\n"
+	var m *AnthropicModel
+	var calls *int32
+	m, calls = antServer(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"content": []any{map[string]any{
+				"type": "tool_use",
+				"id":   "submit-plan",
+				"name": "submit",
+				"input": map[string]any{
+					"remove":  []any{map[string]any{"start_line": 3, "end_line": 3}},
+					"replace": []any{map[string]any{"line": 4, "old": "new", "new": "n..."}},
+					"fold":    []any{},
+					"summary": "Changes the value.",
+				},
+			}},
+			"stop_reason": "tool_use",
+			"usage": map[string]int{
+				"input_tokens":                10,
+				"output_tokens":               5,
+				"cache_creation_input_tokens": 50,
+				"cache_read_input_tokens":     20,
+			},
+		})
+	})
+
+	res, err := Abridge(context.Background(), m, Request{UnifiedDiff: diff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(calls); got != 1 {
+		t.Fatalf("model calls = %d, want 1", got)
+	}
+	if res.InputTokens != 80 {
+		t.Errorf("InputTokens = %d, want 80 (10 uncached + 50 write + 20 read)", res.InputTokens)
+	}
+	if res.CacheWriteTokens != 50 || res.CacheReadTokens != 20 || res.OutputTokens != 5 {
+		t.Errorf("usage = write=%d read=%d out=%d, want write=50 read=20 out=5", res.CacheWriteTokens, res.CacheReadTokens, res.OutputTokens)
+	}
+}
+
 // TestGenerate_RetriesTransient verifies a 429 and a 529 are retried and the
 // eventual 200 is returned.
 func TestGenerate_RetriesTransient(t *testing.T) {
