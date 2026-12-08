@@ -966,6 +966,8 @@ func abridgeChunked(ctx context.Context, model Model, req Request) (*Result, err
 		}
 		merged.InputTokens += res.InputTokens
 		merged.OutputTokens += res.OutputTokens
+		merged.CacheWriteTokens += res.CacheWriteTokens
+		merged.CacheReadTokens += res.CacheReadTokens
 		if strings.TrimSpace(res.SmartDiff) != "" {
 			piece := res.SmartDiff
 			if chunk.sectionID >= 0 {

@@ -52,8 +52,14 @@ func TestAbridge_AnthropicEditPlanEndToEnd(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if !strings.Contains(req.System, "edit plan") {
+		if len(req.System) != 1 || !strings.Contains(req.System[0].Text, "edit plan") {
 			t.Errorf("system prompt does not describe edit plans")
+		}
+		if req.System[0].CacheControl == nil {
+			t.Errorf("system prompt is not a cache breakpoint")
+		}
+		if len(req.Messages) > 0 && req.Messages[0].Content[len(req.Messages[0].Content)-1].CacheControl == nil {
+			t.Errorf("numbered diff is not a cache breakpoint")
 		}
 		if len(req.Tools) != 2 || req.Tools[0].Name != "preview_plan" || req.Tools[1].Name != "submit" || strings.Contains(string(req.Tools[1].InputSchema), "smart_diff") || !strings.Contains(string(req.Tools[1].InputSchema), `"fold"`) {
 			t.Errorf("unexpected plan tool schema: %+v", req.Tools)

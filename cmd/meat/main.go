@@ -213,7 +213,11 @@ func run(ctx context.Context, o runOpts) error {
 	cacheStore(o.cacheDir, key, res)
 
 	o.render(res)
-	fmt.Fprintf(o.stderr, "\nmeat: tokens in=%d out=%d in %s\n", res.InputTokens, res.OutputTokens, elapsed)
+	cached := ""
+	if res.CacheReadTokens > 0 || res.CacheWriteTokens > 0 {
+		cached = fmt.Sprintf(" (cache read=%d write=%d)", res.CacheReadTokens, res.CacheWriteTokens)
+	}
+	fmt.Fprintf(o.stderr, "\nmeat: tokens in=%d%s out=%d in %s\n", res.InputTokens, cached, res.OutputTokens, elapsed)
 	return nil
 }
 
