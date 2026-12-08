@@ -118,25 +118,18 @@ func (tb *toolbox) run(ctx context.Context, name string, input json.RawMessage) 
 	}
 }
 
-// resolveInRoot joins rel to the repo root and verifies the result stays inside
-// it, defeating path traversal via .. or absolute paths.
-func (tb *toolbox) resolveInRoot(rel string) (string, error) {
+// cleanRepoPath validates and cleans a path supplied relative to the repo root.
+// File operations must still be performed with os.OpenInRoot: lexical
+// validation alone cannot account for symlinks.
+func cleanRepoPath(rel string) (string, error) {
 	clean := filepath.Clean(rel)
 	if filepath.IsAbs(clean) {
 		return "", fmt.Errorf("path must be relative to the repo root")
 	}
-	rootAbs, err := filepath.Abs(tb.root)
-	if err != nil {
-		return "", err
-	}
-	absAbs, err := filepath.Abs(filepath.Join(tb.root, clean))
-	if err != nil {
-		return "", err
-	}
-	if absAbs != rootAbs && !strings.HasPrefix(absAbs, rootAbs+string(os.PathSeparator)) {
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path escapes the repo root")
 	}
-	return absAbs, nil
+	return clean, nil
 }
 
 type readFileInput struct {
@@ -150,11 +143,16 @@ func (tb *toolbox) readFile(raw json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return fmt.Sprintf("invalid input: %v", err), true
 	}
-	abs, err := tb.resolveInRoot(in.Path)
+	path, err := cleanRepoPath(in.Path)
 	if err != nil {
 		return err.Error(), true
 	}
-	data, err := os.ReadFile(abs)
+	file, err := os.OpenInRoot(tb.root, path)
+	if err != nil {
+		return fmt.Sprintf("read %s: %v", in.Path, err), true
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return fmt.Sprintf("read %s: %v", in.Path, err), true
 	}
@@ -180,10 +178,11 @@ func (tb *toolbox) grep(ctx context.Context, raw json.RawMessage) (string, bool)
 	}
 	args := []string{"grep", "-n", "-I", "--no-color", "-e", in.Pattern}
 	if in.Path != "" {
-		if _, err := tb.resolveInRoot(in.Path); err != nil {
+		path, err := cleanRepoPath(in.Path)
+		if err != nil {
 			return err.Error(), true
 		}
-		args = append(args, "--", in.Path)
+		args = append(args, "--", path)
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = tb.root
