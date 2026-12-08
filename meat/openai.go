@@ -108,8 +108,18 @@ type openAIResp struct {
 }
 
 type openAIUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens       int                      `json:"input_tokens"`
+	OutputTokens      int                      `json:"output_tokens"`
+	InputTokenDetails *openAIInputTokenDetails `json:"input_tokens_details"`
+}
+
+// openAIInputTokenDetails reports the platform's implicit prefix cache: the
+// cached tokens are a subset of InputTokens (unlike Anthropic, whose usage
+// excludes cached tokens), billed at a discount with no write premium, so
+// meat surfaces them as CacheReadTokens only. Endpoints that do not
+// replicate OpenAI caching omit this and report zeros.
+type openAIInputTokenDetails struct {
+	CachedTokens int `json:"cached_tokens"`
 }
 
 type openAIError struct {
@@ -205,6 +215,9 @@ func (m *OpenAIModel) Generate(ctx context.Context, system string, messages []Me
 	out := &Response{
 		InputTokens:  resp.Usage.InputTokens,
 		OutputTokens: resp.Usage.OutputTokens,
+	}
+	if resp.Usage.InputTokenDetails != nil {
+		out.CacheReadTokens = resp.Usage.InputTokenDetails.CachedTokens
 	}
 	for _, rawItem := range resp.Output {
 		blocks, err := blocksFromOpenAIItem(rawItem)

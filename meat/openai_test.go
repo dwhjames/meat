@@ -194,6 +194,52 @@ func TestOpenAIGenerate_StreamingText(t *testing.T) {
 	}
 }
 
+func TestOpenAIGenerate_CachedTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		writeOpenAIEvent(w, map[string]any{
+			"type": "response.completed",
+			"response": map[string]any{
+				"id":     "resp_cached",
+				"status": "completed",
+				"output": []any{},
+				"usage": map[string]any{
+					"input_tokens":  100,
+					"output_tokens": 5,
+					// cached tokens are a subset of input_tokens, not additive.
+					"input_tokens_details": map[string]int{"cached_tokens": 80},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	// A second call without input_tokens_details: endpoints that omit it
+	// (or don't replicate OpenAI caching) report zeros.
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		writeOpenAIEvent(w, openAICompleted("resp_plain", 7, 3))
+	}))
+	defer plain.Close()
+
+	m := &OpenAIModel{BaseURL: srv.URL, HTTPC: srv.Client()}
+	gen := func() *Response {
+		resp, err := m.Generate(context.Background(), "sys", []Message{{Role: RoleUser, Content: []Block{textBlock("hi")}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	if got := gen(); got.CacheReadTokens != 80 || got.InputTokens != 100 || got.OutputTokens != 5 || got.CacheWriteTokens != 0 {
+		t.Errorf("cached usage = read=%d write=%d in=%d out=%d, want read=80 write=0 in=100 out=5", got.CacheReadTokens, got.CacheWriteTokens, got.InputTokens, got.OutputTokens)
+	}
+	m.BaseURL = plain.URL
+	if got := gen(); got.CacheReadTokens != 0 || got.InputTokens != 7 {
+		t.Errorf("uncached usage = read=%d in=%d, want read=0 in=7", got.CacheReadTokens, got.InputTokens)
+	}
+}
+
 func TestOpenAIGenerate_IncompleteIsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "text/event-stream")
